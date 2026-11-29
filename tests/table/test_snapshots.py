@@ -26,11 +26,12 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg import __version__
+from pyiceberg.avro.file import AvroFile
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.expressions import EqualTo
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, write_positional_deletes
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, Transaction
@@ -1224,3 +1225,124 @@ def test_an_upsert_still_commits_beside_a_concurrent_upsert_of_another_key(catal
         4,
         5,
     ]
+
+
+class _RemoveDeleteFiles(_OverwriteFiles):
+    """An overwrite that records the removal of delete files as well as data files.
+
+    ``_OverwriteFiles`` records only data files, and refuses a delete file passed to
+    ``delete_data_file``. A maintenance tool that drops delete files no data file needs any more
+    lifts that filter, as this does; the manifest writing beneath it is what these tests are about.
+    """
+
+    def _deleted_entries(self) -> list[ManifestEntry]:
+        assert self._parent_snapshot_id is not None
+        previous = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+        assert previous is not None
+        return [
+            ManifestEntry.from_args(
+                status=ManifestEntryStatus.DELETED,
+                snapshot_id=self._snapshot_id,
+                sequence_number=entry.sequence_number,
+                file_sequence_number=entry.file_sequence_number,
+                data_file=entry.data_file,
+            )
+            for manifest in previous.manifests(self._io)
+            for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True)
+            if entry.data_file in self._deleted_data_files
+        ]
+
+
+def _commit_two_deletes_then_remove_one(table: Table) -> tuple[DataFile, DataFile]:
+    """Delete ids 2 and 4 with one delete file each, committed together, then remove the first file.
+
+    Committed together, the two delete files share one delete manifest, so removing one leaves that
+    manifest partly emptied and it is rewritten around the other.
+    """
+    data_file = next(iter(table.scan().plan_files())).file
+    removed = write_positional_deletes(table.io, table.metadata, [(data_file.file_path, 1)])
+    kept = write_positional_deletes(table.io, table.metadata, [(data_file.file_path, 3)])
+    with table.transaction() as txn:
+        with txn.update_snapshot().overwrite() as producer:
+            producer.append_data_file(removed)
+            producer.append_data_file(kept)
+
+    with table.transaction() as txn:
+        with _RemoveDeleteFiles(operation=Operation.OVERWRITE, transaction=txn, io=table.io) as producer:
+            producer.delete_data_file(removed)
+    return removed, kept
+
+
+def test_a_partly_emptied_delete_manifest_is_rewritten_as_a_delete_manifest(deletable_table: Table) -> None:
+    """The manifest rewritten around the surviving delete file must still say it holds deletes.
+
+    Rewritten under the default ``data`` label, the surviving delete file is listed as a data file:
+    a reader that plans data files from data manifests takes it for one, and its deletes no longer
+    apply.
+    """
+    removed, kept = _commit_two_deletes_then_remove_one(deletable_table)
+
+    snapshot = deletable_table.current_snapshot()
+    assert snapshot is not None
+    holding_kept = [
+        manifest
+        for manifest in snapshot.manifests(deletable_table.io)
+        if any(entry.data_file == kept for entry in manifest.fetch_manifest_entry(deletable_table.io))
+    ]
+    assert len(holding_kept) == 1
+    manifest = holding_kept[0]
+    assert manifest.content == ManifestContent.DELETES
+    with AvroFile[ManifestEntry](deletable_table.io.new_input(manifest.manifest_path)) as avro_file:
+        assert avro_file.header.meta["content"] == "deletes", "the manifest list and the file disagree"
+    assert sorted(row["id"] for row in deletable_table.scan().to_arrow().to_pylist()) == [1, 2, 3, 5]
+
+
+def test_the_surviving_delete_keeps_its_sequence_numbers(deletable_table: Table) -> None:
+    """A delete file applies to data files at or below its sequence number, so a rewrite keeps it."""
+    _, kept = _commit_two_deletes_then_remove_one(deletable_table)
+    snapshot = deletable_table.current_snapshot()
+    assert snapshot is not None and snapshot.parent_snapshot_id is not None
+    parent = deletable_table.metadata.snapshot_by_id(snapshot.parent_snapshot_id)
+    assert parent is not None
+
+    def entries_for(source: Snapshot) -> list[ManifestEntry]:
+        return [
+            entry
+            for manifest in source.manifests(deletable_table.io)
+            for entry in manifest.fetch_manifest_entry(deletable_table.io)
+            if entry.data_file == kept
+        ]
+
+    (before,) = entries_for(parent)
+    (after,) = entries_for(snapshot)
+    assert after.status == ManifestEntryStatus.EXISTING
+    assert (after.sequence_number, after.file_sequence_number, after.snapshot_id) == (
+        before.sequence_number,
+        before.file_sequence_number,
+        before.snapshot_id,
+    )
+
+
+def test_a_removed_delete_file_is_recorded_in_a_delete_manifest(deletable_table: Table) -> None:
+    """The entry recording a delete file's removal is about a delete file, so it is kept with them.
+
+    Recorded in a ``data`` manifest, it reports a delete file as a removed data file to anything
+    that reads removals by manifest content, such as an incremental reader.
+    """
+    removed, _ = _commit_two_deletes_then_remove_one(deletable_table)
+
+    snapshot = deletable_table.current_snapshot()
+    assert snapshot is not None
+    recorded = [
+        (manifest.content, entry.snapshot_id)
+        for manifest in snapshot.manifests(deletable_table.io)
+        for entry in manifest.fetch_manifest_entry(deletable_table.io, discard_deleted=False)
+        if entry.status == ManifestEntryStatus.DELETED and entry.data_file == removed
+    ]
+    assert recorded == [(ManifestContent.DELETES, snapshot.snapshot_id)]
+    for manifest in snapshot.manifests(deletable_table.io):
+        expected = DataFileContent.DATA if manifest.content == ManifestContent.DATA else DataFileContent.POSITION_DELETES
+        entries = manifest.fetch_manifest_entry(deletable_table.io, discard_deleted=False)
+        assert all(entry.data_file.content == expected for entry in entries), (
+            "a manifest's declared content disagrees with the files inside it"
+        )
