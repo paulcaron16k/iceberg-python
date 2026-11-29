@@ -291,11 +291,16 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         def _write_delete_manifest() -> list[ManifestFile]:
             if len(deleted_entries) > 0:
                 deleted_manifests = []
-                partition_groups: dict[int, list[ManifestEntry]] = defaultdict(list)
+                # Grouped by content as well as spec, as the added files are above: an entry
+                # recording a delete file's removal belongs in a delete manifest. Only a producer
+                # whose `_deleted_entries` records delete files reaches the DELETES group; for
+                # `_OverwriteFiles` and `_DeleteFiles` every entry here is a data file.
+                partition_groups: dict[tuple[int, ManifestContent], list[ManifestEntry]] = defaultdict(list)
                 for deleted_entry in deleted_entries:
-                    partition_groups[deleted_entry.data_file.spec_id].append(deleted_entry)
-                for spec_id, entries in partition_groups.items():
-                    with self.new_manifest_writer(self.spec(spec_id)) as writer:
+                    data_file = deleted_entry.data_file
+                    partition_groups[(data_file.spec_id, _manifest_content_for(data_file))].append(deleted_entry)
+                for (spec_id, content), entries in partition_groups.items():
+                    with self.new_manifest_writer(self.spec(spec_id), content=content) as writer:
                         for entry in entries:
                             writer.add_entry(entry)
                     deleted_manifests.append(writer.to_manifest_file())
@@ -900,8 +905,12 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
                 if len(entries_to_write) == 0:
                     continue
 
-                # We have to rewrite the manifest file without the deleted data files
-                with self.new_manifest_writer(self.spec(manifest_file.partition_spec_id)) as writer:
+                # We have to rewrite the manifest file without the deleted data files. It keeps the
+                # content it was written with: a delete manifest rewritten as `data` would make a
+                # reader take its delete files for data files.
+                with self.new_manifest_writer(
+                    self.spec(manifest_file.partition_spec_id), content=manifest_file.content
+                ) as writer:
                     for entry in entries_to_write:
                         writer.add_entry(
                             ManifestEntry.from_args(
