@@ -141,8 +141,8 @@ class DeleteFileIndex:
       and partition. An unpartitioned spec is one with no fields
       (``PartitionSpec.is_unpartitioned``), so its partition tuple is empty.
 
-    Scan planning still refuses equality deletes before indexing them; this index
-    knowing them is what lets commit validation see a concurrent one.
+    Scan planning and commit validation both use it: a scan task carries every delete that
+    applies to its file, and ``ArrowScan`` applies equality deletes by value.
     """
 
     def __init__(self) -> None:
