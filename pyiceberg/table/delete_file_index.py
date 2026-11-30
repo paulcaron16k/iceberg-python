@@ -16,11 +16,17 @@
 # under the License.
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 from pyiceberg.expressions import EqualTo
 from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
-from pyiceberg.manifest import INITIAL_SEQUENCE_NUMBER, POSITIONAL_DELETE_SCHEMA, DataFile, ManifestEntry
+from pyiceberg.manifest import (
+    INITIAL_SEQUENCE_NUMBER,
+    POSITIONAL_DELETE_SCHEMA,
+    DataFile,
+    DataFileContent,
+    ManifestEntry,
+)
 from pyiceberg.typedef import Record
 
 PATH_FIELD_ID = 2147483546
@@ -57,6 +63,25 @@ class PositionDeletes:
     def referenced_delete_files(self) -> list[DataFile]:
         self._ensure_indexed()
         return [data_file for data_file, _ in self._files]
+
+
+class EqualityDeletes(PositionDeletes):
+    """Collects equality delete files and indexes them by sequence number.
+
+    The spec's scan-planning rule differs from a position delete's in one place:
+    an equality delete applies to a data file whose data sequence number is
+    *strictly lower* than its own, because a writer may add a row and delete an
+    older copy of it in the same commit. So the comparison is ``bisect_right``.
+    """
+
+    __slots__ = ()
+
+    def filter_by_seq(self, seq: int) -> list[DataFile]:
+        self._ensure_indexed()
+        if not self._files:
+            return []
+        start_idx = bisect_right(self._seqs, seq)
+        return [delete_file for delete_file, _ in self._files[start_idx:]]
 
 
 def _has_path_bounds(delete_file: DataFile) -> bool:
@@ -103,18 +128,47 @@ def _partition_key(spec_id: int, partition: Record | None) -> tuple[int, Record]
 
 
 class DeleteFileIndex:
-    """Indexes position delete files by partition and by exact data file path."""
+    """Indexes delete files by partition and by exact data file path.
+
+    Position deletes and deletion vectors are indexed by the data file they name,
+    or else by their spec and partition. Equality deletes follow the spec's own
+    two rules (see "Scan Planning"):
+
+    * one applies to a data file only at a *strictly lower* data sequence number
+      (:class:`EqualityDeletes`);
+    * one written under an unpartitioned spec is *global*: it applies to data
+      files of every spec and partition. Otherwise it applies within its own spec
+      and partition. An unpartitioned spec is one with no fields
+      (``PartitionSpec.is_unpartitioned``), so its partition tuple is empty.
+
+    Scan planning still refuses equality deletes before indexing them; this index
+    knowing them is what lets commit validation see a concurrent one.
+    """
 
     def __init__(self) -> None:
         self._by_partition: dict[tuple[int, Record], PositionDeletes] = {}
         self._by_path: dict[str, PositionDeletes] = {}
+        self._eq_by_partition: dict[tuple[int, Record], EqualityDeletes] = {}
+        self._eq_global = EqualityDeletes()
+        self._has_eq_global = False
 
     def is_empty(self) -> bool:
-        return not self._by_partition and not self._by_path
+        return not self._by_partition and not self._by_path and not self._eq_by_partition and not self._has_eq_global
 
     def add_delete_file(self, manifest_entry: ManifestEntry, partition_key: Record | None = None) -> None:
         delete_file = manifest_entry.data_file
         seq = manifest_entry.sequence_number or INITIAL_SEQUENCE_NUMBER
+
+        if delete_file.content == DataFileContent.EQUALITY_DELETES:
+            partition = partition_key if partition_key is not None else delete_file.partition
+            if not partition:
+                self._eq_global.add(delete_file, seq)
+                self._has_eq_global = True
+            else:
+                key = _partition_key(delete_file.spec_id or 0, partition)
+                self._eq_by_partition.setdefault(key, EqualityDeletes()).add(delete_file, seq)
+            return
+
         target_path = delete_file.referenced_data_file or _referenced_data_file_path(delete_file)
 
         if target_path:
@@ -144,6 +198,12 @@ class DeleteFileIndex:
         if path_deletes:
             deletes.update(path_deletes.filter_by_seq(seq_num))
 
+        eq_deletes = self._eq_by_partition.get(key)
+        if eq_deletes:
+            deletes.update(eq_deletes.filter_by_seq(seq_num))
+        if self._has_eq_global:
+            deletes.update(self._eq_global.filter_by_seq(seq_num))
+
         return deletes
 
     def referenced_delete_files(self) -> list[DataFile]:
@@ -154,5 +214,11 @@ class DeleteFileIndex:
 
         for deletes in self._by_path.values():
             data_files.extend(deletes.referenced_delete_files())
+
+        for eq_deletes in self._eq_by_partition.values():
+            data_files.extend(eq_deletes.referenced_delete_files())
+
+        if self._has_eq_global:
+            data_files.extend(self._eq_global.referenced_delete_files())
 
         return data_files

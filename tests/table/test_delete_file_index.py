@@ -233,3 +233,50 @@ def test_record_equality_for_partition_lookup() -> None:
 
     assert len(index.for_data_file(1, data_file, partition_b)) == 1
     assert len(index.for_data_file(1, data_file, partition_c)) == 0
+
+
+def _create_equality_delete(sequence_number: int = 1, spec_id: int = 0, partition: Record | None = None) -> ManifestEntry:
+    delete_file = DataFile.from_args(
+        content=DataFileContent.EQUALITY_DELETES,
+        file_path=f"s3://bucket/eq-delete-{spec_id}-{sequence_number}.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=partition if partition is not None else Record(),
+        record_count=10,
+        file_size_in_bytes=100,
+        equality_ids=[1],
+    )
+    delete_file._spec_id = spec_id
+    return ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, sequence_number=sequence_number, data_file=delete_file)
+
+
+def test_an_equality_delete_applies_only_at_a_strictly_lower_sequence_number() -> None:
+    """Unlike a position delete, which also applies at its own sequence number."""
+    index = DeleteFileIndex()
+    index.add_delete_file(_create_equality_delete(sequence_number=4))
+    data_file = _create_data_file()
+
+    assert len(index.for_data_file(3, data_file)) == 1
+    assert index.for_data_file(4, data_file) == set()
+    assert index.for_data_file(5, data_file) == set()
+
+
+def test_an_equality_delete_under_an_unpartitioned_spec_is_global() -> None:
+    """It applies to data files of every spec and partition, not only its own spec's."""
+    index = DeleteFileIndex()
+    entry = _create_equality_delete(sequence_number=3, spec_id=1)
+    index.add_delete_file(entry, entry.data_file.partition)
+
+    data_file = _create_data_file(spec_id=0)
+    assert index.for_data_file(2, data_file, Record("b")) == {entry.data_file}
+    assert index.for_data_file(2, data_file, Record("a")) == {entry.data_file}
+    assert entry.data_file in index.referenced_delete_files()
+
+
+def test_a_partitioned_equality_delete_applies_within_its_own_spec_and_partition() -> None:
+    index = DeleteFileIndex()
+    entry = _create_equality_delete(sequence_number=3, spec_id=0, partition=Record("b"))
+    index.add_delete_file(entry, entry.data_file.partition)
+
+    assert index.for_data_file(2, _create_data_file(spec_id=0), Record("b")) == {entry.data_file}
+    assert index.for_data_file(2, _create_data_file(spec_id=0), Record("a")) == set()
+    assert index.for_data_file(2, _create_data_file(spec_id=1), Record("b")) == set()
