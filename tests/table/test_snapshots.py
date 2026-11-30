@@ -31,7 +31,15 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.expressions import EqualTo
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, write_positional_deletes
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestFile
+from pyiceberg.manifest import (
+    DataFile,
+    DataFileContent,
+    FileFormat,
+    ManifestContent,
+    ManifestEntry,
+    ManifestEntryStatus,
+    ManifestFile,
+)
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, Transaction
@@ -54,6 +62,7 @@ from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BooleanType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
     TimestampType,
@@ -1346,3 +1355,91 @@ def test_a_removed_delete_file_is_recorded_in_a_delete_manifest(deletable_table:
         assert all(entry.data_file.content == expected for entry in entries), (
             "a manifest's declared content disagrees with the files inside it"
         )
+
+
+def _commit_equality_delete(table: Table, ids: list[int], partition: Record) -> DataFile:
+    """Commit one equality delete on ``id`` under the table's current spec, as a CDC writer would."""
+    import pyarrow.parquet as pq
+
+    rows = pa.table({"id": pa.array(ids, type=pa.int64())})
+    path = f"{table.location()}/data/eq-delete-{uuid.uuid4()}.parquet"
+    with table.io.new_output(path).create() as fh:
+        pq.write_table(rows, fh)
+    delete_file = DataFile.from_args(
+        content=DataFileContent.EQUALITY_DELETES,
+        file_path=path,
+        file_format=FileFormat.PARQUET,
+        partition=partition,
+        record_count=len(ids),
+        file_size_in_bytes=len(table.io.new_input(path)),
+        equality_ids=[table.schema().find_field("id").field_id],
+    )
+    delete_file.spec_id = table.spec().spec_id
+    with table.transaction() as txn:
+        with txn.update_snapshot().overwrite() as producer:
+            producer.append_data_file(delete_file)
+    return delete_file
+
+
+@pytest.mark.parametrize("then_append", [False, True], ids=["delete_is_head", "append_after_delete"])
+@pytest.mark.parametrize("kind", ["position", "equality_partition", "equality_global"])
+def test_a_rewrite_is_refused_when_a_concurrent_delete_applies_to_its_files(
+    catalog: Catalog, kind: str, then_append: bool
+) -> None:
+    """A rewrite planned before a delete landed must not commit over it (ZMBNI-318).
+
+    The rewritten files are committed at a higher sequence number than the delete, so it no longer
+    applies to them and the rows it removed come back. Commit validation has to see the delete.
+
+    Two things hid it. The validator compared new deletes with the sequence number of the catalog's
+    head rather than of the snapshot the rewrite started from, so a delete followed by any other
+    commit was older than the comparison and missed (``append_after_delete``). And the delete index
+    filed an equality delete as a position delete in its own spec, so a *global* one -- written under
+    an unpartitioned spec, here after the table dropped its partitioning -- was never matched
+    against data files of another spec.
+    """
+    catalog.create_namespace("eq")
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "category", StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("eq.t", schema, partition_spec=spec, properties={"format-version": "2"})
+    rows = pa.table(
+        {"id": pa.array([1, 2, 3, 4], type=pa.int64()), "category": pa.array(["a", "b", "a", "b"])},
+        schema=table.schema().as_arrow(),
+    )
+    table.append(rows)
+    written_under = table.metadata
+    if kind == "equality_global":
+        with table.update_spec() as update:
+            update.remove_field("category")
+
+    planned = catalog.load_table("eq.t")
+    doomed = [task.file for task in planned.scan().plan_files() if task.file.partition == Record("b")]
+    replacement = list(
+        _dataframe_to_data_files(
+            table_metadata=written_under, df=rows.filter(pa.compute.equal(rows["category"], "b")), io=planned.io
+        )
+    )
+    for data_file in replacement:
+        data_file.spec_id = written_under.default_spec_id
+
+    other = catalog.load_table("eq.t")
+    if kind == "position":
+        delete_file = write_positional_deletes(
+            other.io, other.metadata, [(doomed[0].file_path, 0)], partition=doomed[0].partition, spec_id=doomed[0].spec_id
+        )
+        with other.transaction() as txn:
+            with txn.update_snapshot().overwrite() as producer:
+                producer.append_data_file(delete_file)
+    else:
+        _commit_equality_delete(other, [2], Record("b") if kind == "equality_partition" else Record())
+    if then_append:
+        other = catalog.load_table("eq.t")
+        other.append(pa.table({"id": pa.array([9], type=pa.int64()), "category": pa.array(["a"])}, schema=rows.schema))
+
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        with planned.transaction() as txn:
+            with txn.update_snapshot().overwrite() as producer:
+                for data_file in doomed:
+                    producer.delete_data_file(data_file)
+                for data_file in replacement:
+                    producer.append_data_file(data_file)

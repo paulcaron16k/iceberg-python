@@ -420,19 +420,30 @@ def _validate_no_new_deletes_for_data_files(
 ) -> None:
     """Validate no new delete files must be applied for data files that have been added to the table since a starting snapshot.
 
+    The two snapshots are named as ``_added_delete_files`` names them, which is the reverse of the
+    Java API: ``starting_snapshot`` is where the walk back through history *starts*, the branch's
+    current head, and ``parent_snapshot`` is where it stops, the snapshot the operation began from.
+    ``_SnapshotProducer._validate_concurrency`` passes them that way.
+
+    A new delete conflicts when it applies to a data file as the operation saw it, so it is compared
+    with the sequence number of the snapshot the operation began from -- Java's
+    ``startingSequenceNumber``. Comparing with the head's instead missed every delete that was
+    followed by another commit: it was older than the head, so the index did not apply it, and a
+    rewrite committed over it and brought its rows back (ZMBNI-318).
+
     Args:
         table: Table to validate
-        starting_snapshot: Snapshot current at the start of the operation
+        starting_snapshot: Branch head the history walk starts from
         data_filter: Expression used to find added data files
         data_files: data files to validate have no new deletes
-        parent_snapshot: Ending snapshot on the branch being validated
+        parent_snapshot: Snapshot the operation began from, where the walk stops (exclusive)
     """
     # If there is no current state, or no files has been added
     if table.format_version < 2:
         return
 
     deletes = _added_delete_files(table, starting_snapshot, data_filter, None, parent_snapshot)
-    seq_num = _starting_sequence_number(table, starting_snapshot)
+    seq_num = _starting_sequence_number(table, parent_snapshot) if parent_snapshot is not None else INITIAL_SEQUENCE_NUMBER
 
     # Fail to any delete file found that applies to files written in or before the starting snapshot
     for data_file in data_files:
