@@ -1800,6 +1800,8 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
     unique_deletes: dict[_DeleteFileKey, DataFile] = {}
     for task in tasks:
         for delete_file in task.delete_files:
+            if delete_file.content == DataFileContent.EQUALITY_DELETES:
+                continue  # read by _EqualityDeletes, keyed by value rather than by position
             key = _DeleteFileKey(delete_file.file_path, delete_file.content_offset, delete_file.content_size_in_bytes)
             unique_deletes.setdefault(key, delete_file)
     if len(unique_deletes) > 0:
@@ -1818,6 +1820,140 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
     return deletes_per_file
 
 
+class _EqualityDeletes:
+    """The rows a group of equality delete files with the same equality fields removes.
+
+    A row is deleted when its values in every equality field equal one delete row's, where a null
+    equals a null and NaN equals NaN (the spec's "Equality Delete Files"; Java compares through
+    ``StructLikeSet``, which treats both as equal values).
+
+    Each field is encoded as an index into the distinct values the delete files hold, with
+    ``pc.index_in(skip_nulls=False)``: that kernel matches null to null and NaN to NaN, which a hash
+    join does not (it never matches a null key). A row whose value is absent from any field's set
+    cannot be deleted. With one field that is the whole test; with several, the surviving rows'
+    index tuples are semi-joined against the delete rows' tuples -- integer keys, never null.
+    """
+
+    __slots__ = ("field_ids", "_value_sets", "_codes", "_cast_value_sets")
+
+    def __init__(self, field_ids: tuple[int, ...], tables: list[pa.Table]) -> None:
+        self.field_ids = field_ids
+        columns = [str(field_id) for field_id in field_ids]
+        rows = pa.concat_tables(tables, promote_options="permissive") if len(tables) > 1 else tables[0]
+        self._value_sets: dict[int, pa.Array] = {
+            field_id: pc.unique(rows.column(name).combine_chunks()) for field_id, name in zip(field_ids, columns, strict=True)
+        }
+        self._codes: pa.Table | None = None
+        if len(field_ids) > 1:
+            codes = pa.table(
+                {
+                    name: pc.index_in(rows.column(name), value_set=self._value_sets[field_id], skip_nulls=False)
+                    for field_id, name in zip(field_ids, columns, strict=True)
+                }
+            )
+            self._codes = codes.group_by(columns).aggregate([])
+        self._cast_value_sets: dict[tuple[int, pa.DataType], pa.Array] = {}
+
+    def _value_set(self, field_id: int, data_type: pa.DataType) -> pa.Array:
+        value_set = self._value_sets[field_id]
+        if value_set.type == data_type:
+            return value_set
+        key = (field_id, data_type)
+        if key not in self._cast_value_sets:
+            self._cast_value_sets[key] = value_set.cast(data_type)
+        return self._cast_value_sets[key]
+
+    def deleted(self, columns: dict[int, pa.Array]) -> pa.Array:
+        """Return a boolean mask over the rows, True where a row is deleted."""
+        codes = [
+            pc.index_in(columns[field_id], value_set=self._value_set(field_id, columns[field_id].type), skip_nulls=False)
+            for field_id in self.field_ids
+        ]
+        if self._codes is None:
+            return pc.is_valid(codes[0])
+
+        num_rows = len(codes[0])
+        names = [str(field_id) for field_id in self.field_ids]
+        candidates = pa.table({**dict(zip(names, codes, strict=True)), "_pos": pa.array(range(num_rows), type=pa.int64())})
+        candidates = candidates.filter(functools.reduce(pc.and_, (pc.is_valid(code) for code in codes)))
+        if candidates.num_rows == 0:
+            return pa.array([False] * num_rows, type=pa.bool_())
+        matched = candidates.join(self._codes, keys=names, join_type="left semi").column("_pos")
+        return pc.is_in(pa.array(range(num_rows), type=pa.int64()), value_set=matched.combine_chunks())
+
+
+def _equality_key_fields(table_schema: Schema, delete_file: DataFile) -> list[NestedField]:
+    """Return the top-level table fields an equality delete file keys on, refusing what it cannot apply.
+
+    Refusing is the safe direction: a reader that ignored the delete would return the rows it removed.
+    """
+    if not delete_file.equality_ids:
+        raise ValueError(f"Equality delete file has no equality field ids: {delete_file.file_path}")
+    top_level = {field.field_id: field for field in table_schema.fields}
+    fields = []
+    for field_id in delete_file.equality_ids:
+        if field_id in top_level:
+            fields.append(top_level[field_id])
+            continue
+        try:
+            table_schema.find_field(field_id)
+        except ValueError:
+            raise ValueError(
+                f"Equality delete keys on field {field_id}, which the table schema no longer has: {delete_file.file_path}"
+            ) from None
+        raise NotImplementedError(f"Equality delete on a nested field ({field_id}) is not supported: {delete_file.file_path}")
+    return fields
+
+
+def _read_equality_deletes(io: FileIO, delete_file: DataFile, table_metadata: TableMetadata) -> pa.Table:
+    """Read an equality delete file's rows, projected onto the current schema and named by field id.
+
+    Read through the data-file reader, so its columns are matched by field id, renamed and promoted
+    exactly as a data file's are, and the two sides of the comparison have the same types.
+    """
+    from pyiceberg.table import FileScanTask
+
+    table_schema = table_metadata.schema()
+    fields = _equality_key_fields(table_schema, delete_file)
+    key_schema = Schema(*fields)
+    batches = _task_to_record_batches(
+        io,
+        FileScanTask(delete_file),
+        AlwaysTrue(),
+        key_schema,
+        table_schema,
+        {field.field_id for field in fields},
+        None,
+        True,
+        table_metadata.name_mapping(),
+        table_metadata.specs().get(delete_file.spec_id),
+        table_metadata.format_version,
+    )
+    tables = [pa.Table.from_batches([batch]) for batch in batches]
+    if tables:
+        rows = pa.concat_tables(tables, promote_options="permissive")
+    else:
+        rows = schema_to_pyarrow(key_schema, include_field_ids=False).empty_table()
+    return rows.rename_columns([str(field.field_id) for field in fields])
+
+
+def _apply_equality_deletes(
+    batches: Iterable[pa.RecordBatch], matchers: list[_EqualityDeletes], read_schema: Schema, projected_schema: Schema
+) -> Iterator[pa.RecordBatch]:
+    """Drop the rows any matcher deletes, then the columns read only to match them."""
+    names = {field.field_id: field.name for field in read_schema.fields}
+    keep = [field.name for field in projected_schema.fields]
+    for batch in batches:
+        mask = None
+        for matcher in matchers:
+            deleted = matcher.deleted({field_id: batch.column(names[field_id]) for field_id in matcher.field_ids})
+            mask = deleted if mask is None else pc.or_(mask, deleted)
+        if mask is not None:
+            batch = batch.filter(pc.invert(mask))
+        if batch.num_rows:
+            yield batch.select(keep)
+
+
 class ArrowScan:
     _table_metadata: TableMetadata
     _io: FileIO
@@ -1827,6 +1963,8 @@ class ArrowScan:
     _limit: int | None
     _downcast_ns_timestamp_to_us: bool | None
     _dictionary_columns: tuple[str, ...]
+    _equality_deletes: dict[str, pa.Table]
+    _equality_matchers: dict[tuple[tuple[int, ...], frozenset[str]], _EqualityDeletes]
     """Scan the Iceberg Table and create an Arrow construct.
 
     Attributes:
@@ -1859,6 +1997,8 @@ class ArrowScan:
         self._limit = limit
         self._downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE)
         self._dictionary_columns = dictionary_columns
+        self._equality_deletes = {}
+        self._equality_matchers = {}
 
     @property
     def _projected_field_ids(self) -> set[int]:
@@ -1921,7 +2061,10 @@ class ArrowScan:
             ResolveError: When a required field cannot be found in the file
             ValueError: When a field type in the file cannot be projected to the schema type
         """
+        tasks = list(tasks)
         deletes_per_file = _read_all_delete_files(self._io, tasks)
+        self._equality_deletes = self._read_all_equality_deletes(tasks)
+        self._equality_matchers = {}
 
         total_row_count = 0
         executor = ExecutorFactory.get_or_create()
@@ -1949,6 +2092,39 @@ class ArrowScan:
                 # This break will also cancel all running tasks in the executor
                 break
 
+    def _read_all_equality_deletes(self, tasks: list[FileScanTask]) -> dict[str, pa.Table]:
+        """Read every equality delete file the tasks name, once each, keyed by path."""
+        unique = {
+            delete_file.file_path: delete_file
+            for task in tasks
+            for delete_file in task.delete_files
+            if delete_file.content == DataFileContent.EQUALITY_DELETES
+        }
+        if not unique:
+            return {}
+        executor = ExecutorFactory.get_or_create()
+        tables = executor.map(
+            lambda delete_file: _read_equality_deletes(self._io, delete_file, self._table_metadata), unique.values()
+        )
+        return dict(zip(unique, tables, strict=True))
+
+    def _equality_deletes_for(self, task: FileScanTask) -> list[_EqualityDeletes]:
+        """Group the task's equality delete files by their equality fields; one matcher per group."""
+        groups: dict[tuple[int, ...], list[str]] = {}
+        for delete_file in task.delete_files:
+            if delete_file.content == DataFileContent.EQUALITY_DELETES:
+                groups.setdefault(tuple(delete_file.equality_ids or ()), []).append(delete_file.file_path)
+        matchers = []
+        for field_ids, paths in groups.items():
+            # Tasks of one partition share their deletes, so a matcher is built once per set. Two
+            # threads may both build one; either result is the same, and the last write wins.
+            key = (field_ids, frozenset(paths))
+            if key not in self._equality_matchers:
+                tables = [self._equality_deletes[path] for path in sorted(paths)]
+                self._equality_matchers[key] = _EqualityDeletes(field_ids, tables)
+            matchers.append(self._equality_matchers[key])
+        return matchers
+
     def _record_batches_from_scan_tasks_and_deletes(
         self, tasks: Iterable[FileScanTask], deletes_per_file: dict[str, list[ChunkedArray]]
     ) -> Iterator[pa.RecordBatch]:
@@ -1956,13 +2132,24 @@ class ArrowScan:
         for task in tasks:
             if self._limit is not None and total_row_count >= self._limit:
                 break
+            matchers = self._equality_deletes_for(task) if self._equality_deletes else []
+            read_schema = self._projected_schema
+            read_field_ids = self._projected_field_ids
+            if matchers:
+                # The equality fields are read even when not projected, then dropped below.
+                table_schema = self._table_metadata.schema()
+                key_ids = {field_id for matcher in matchers for field_id in matcher.field_ids}
+                projected_ids = {field.field_id for field in self._projected_schema.fields}
+                extra = [table_schema.find_field(field_id) for field_id in sorted(key_ids - projected_ids)]
+                read_schema = Schema(*self._projected_schema.fields, *extra)
+                read_field_ids = read_field_ids | key_ids
             batches = _task_to_record_batches(
                 self._io,
                 task,
                 self._bound_row_filter,
-                self._projected_schema,
+                read_schema,
                 self._table_metadata.schema(),
-                self._projected_field_ids,
+                read_field_ids,
                 deletes_per_file.get(task.file.file_path),
                 self._case_sensitive,
                 self._table_metadata.name_mapping(),
@@ -1971,6 +2158,8 @@ class ArrowScan:
                 self._downcast_ns_timestamp_to_us,
                 self._dictionary_columns,
             )
+            if matchers:
+                batches = _apply_equality_deletes(batches, matchers, read_schema, self._projected_schema)
             for batch in batches:
                 if self._limit is not None:
                     if total_row_count >= self._limit:
