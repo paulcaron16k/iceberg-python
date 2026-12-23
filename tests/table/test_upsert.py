@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import uuid
 from datetime import datetime
 from pathlib import PosixPath
 
@@ -33,7 +34,7 @@ from pyiceberg.table import Table, TableProperties, UpsertResult
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.upsert_util import create_match_filter
 from pyiceberg.transforms import DayTransform
-from pyiceberg.types import IntegerType, LongType, NestedField, StringType, StructType, TimestampType
+from pyiceberg.types import IntegerType, LongType, NestedField, StringType, StructType, TimestampType, UUIDType
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -1094,6 +1095,29 @@ def test_a_conflict_detection_filter_is_checked_against_the_rows_of_concurrent_f
 
     expected = {1: "a", 2: "b", 3: "c"} | dict.fromkeys(winner_keys, "winner") | dict.fromkeys(other_keys, "other")
     assert _rows(catalog, identifier) == sorted(expected.items())
+
+
+def test_a_concurrent_file_is_a_conflict_when_arrow_cannot_evaluate_the_filter_on_its_rows(catalog: Catalog) -> None:
+    """Arrow has no `is_in` kernel for the uuid extension type, so the file falls back to its bounds and conflicts."""
+    identifier = "default.test_conflict_detection_filter_on_uuid_keys"
+    _drop_table(catalog, identifier)
+    schema = Schema(NestedField(1, "id", UUIDType(), required=True), identifier_field_ids=[1])
+    table = catalog.create_table(identifier, schema)
+    arrow_schema = schema_to_pyarrow(schema)
+    table.append(pa.Table.from_pylist([{"id": uuid.UUID(int=1).bytes}], schema=arrow_schema))
+    stale = catalog.load_table(identifier)
+    winner, loser = [uuid.UUID(int=n) for n in (10, 30)], [uuid.UUID(int=20)]
+    table.append(pa.Table.from_pylist([{"id": key.bytes} for key in winner], schema=arrow_schema))
+
+    tx = stale.transaction()
+    update = tx.update_snapshot().overwrite()
+    update.validate_no_conflicting_data_files(In("id", loser))
+    rows = pa.Table.from_pylist([{"id": key.bytes} for key in loser], schema=arrow_schema)
+    for data_file in _dataframe_to_data_files(stale.metadata, rows, stale.io, update.commit_uuid):
+        update.append_data_file(data_file)
+    update.commit()
+    with pytest.raises(ValidationException, match="Added data files were found matching the filter"):
+        tx.commit_transaction()
 
 
 def test_upsert_isolation_level_is_read_from_the_merge_property(catalog: Catalog) -> None:
