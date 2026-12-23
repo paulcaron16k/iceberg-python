@@ -24,7 +24,7 @@ from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError, ValidationException
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow, write_positional_deletes
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -1024,6 +1024,76 @@ def test_concurrent_upserts_of_disjoint_keys_both_commit(catalog: Catalog) -> No
 
     assert_upsert_result(res, expected_updated=0, expected_inserted=1)
     assert _rows(catalog, identifier) == [(1, "winner"), (2, "b"), (3, "c"), (4, "other")]
+
+
+# Disjoint key sets whose ranges interleave, so neither writer's file bounds rule out the other's keys:
+# a few keys each, and more than IN_PREDICATE_LIMIT (200) keys each, where bounds never rule a file out.
+_INTERLEAVED = {
+    "few_keys": ([10, 30, 50], [20, 40]),
+    "over_200_keys": (list(range(100, 1000, 2)), list(range(101, 1001, 2))),
+}
+
+
+@pytest.mark.parametrize("keys", list(_INTERLEAVED.values()), ids=list(_INTERLEAVED))
+def test_concurrent_upserts_of_interleaved_disjoint_keys_both_commit(catalog: Catalog, keys: tuple[list[int], list[int]]) -> None:
+    """A concurrent file the key bounds cannot rule out is read, and conflicts only on a key it holds."""
+    winner_keys, other_keys = keys
+    identifier = "default.test_concurrent_upserts_of_interleaved_disjoint_keys"
+    table = _keyed_table(catalog, identifier)
+    other = catalog.load_table(identifier)
+
+    table.upsert(_keyed_rows(*((key, "winner") for key in winner_keys)))
+    res = other.upsert(_keyed_rows(*((key, "other") for key in other_keys)))
+
+    assert_upsert_result(res, expected_updated=0, expected_inserted=len(other_keys))
+    expected = {1: "a", 2: "b", 3: "c"} | dict.fromkeys(winner_keys, "winner") | dict.fromkeys(other_keys, "other")
+    assert _rows(catalog, identifier) == sorted(expected.items())
+
+
+@pytest.mark.parametrize("keys", list(_INTERLEAVED.values()), ids=list(_INTERLEAVED))
+def test_concurrent_upserts_sharing_one_key_among_interleaved_keys_are_refused(
+    catalog: Catalog, keys: tuple[list[int], list[int]]
+) -> None:
+    """Reading the files keeps a real overlap a conflict, even when it is one key among hundreds."""
+    winner_keys, other_keys = keys
+    identifier = "default.test_concurrent_upserts_sharing_one_key"
+    table = _keyed_table(catalog, identifier)
+    loser = catalog.load_table(identifier)
+
+    table.upsert(_keyed_rows(*((key, "winner") for key in winner_keys)))
+
+    with pytest.raises(ValidationException, match="Added data files were found matching the filter for snapshots {[0-9]+}"):
+        loser.upsert(_keyed_rows(*((key, "loser") for key in [*other_keys, winner_keys[-1]])))
+
+
+@pytest.mark.parametrize("keys", list(_INTERLEAVED.values()), ids=list(_INTERLEAVED))
+def test_a_conflict_detection_filter_is_checked_against_the_rows_of_concurrent_files(
+    catalog: Catalog, keys: tuple[list[int], list[int]]
+) -> None:
+    """The merge-on-read path: `validate_no_conflicting_data_files` refuses a shared key, not shared bounds."""
+    winner_keys, other_keys = keys
+    identifier = "default.test_conflict_detection_filter_reads_rows"
+    table = _keyed_table(catalog, identifier)
+    loser, other = catalog.load_table(identifier), catalog.load_table(identifier)
+    table.append(_keyed_rows(*((key, "winner") for key in winner_keys)))
+
+    def insert(stale: Table, keys: list[int]) -> None:
+        """Insert keys from a handle loaded before the winner's append, so the append is concurrent."""
+        tx = stale.transaction()
+        update = tx.update_snapshot().overwrite()
+        update.validate_no_conflicting_data_files(In("id", keys))
+        rows = _keyed_rows(*((key, "other") for key in keys))
+        for data_file in _dataframe_to_data_files(stale.metadata, rows, stale.io, update.commit_uuid):
+            update.append_data_file(data_file)
+        update.commit()
+        tx.commit_transaction()
+
+    with pytest.raises(ValidationException):
+        insert(loser, [*other_keys, winner_keys[0]])
+    insert(other, other_keys)
+
+    expected = {1: "a", 2: "b", 3: "c"} | dict.fromkeys(winner_keys, "winner") | dict.fromkeys(other_keys, "other")
+    assert _rows(catalog, identifier) == sorted(expected.items())
 
 
 def test_upsert_isolation_level_is_read_from_the_merge_property(catalog: Catalog) -> None:

@@ -19,7 +19,7 @@ from collections.abc import Iterator
 
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.expressions import BooleanExpression
-from pyiceberg.expressions.visitors import ROWS_CANNOT_MATCH, _InclusiveMetricsEvaluator
+from pyiceberg.expressions.visitors import ROWS_CANNOT_MATCH, _InclusiveMetricsEvaluator, bind, extract_field_ids
 from pyiceberg.manifest import (
     INITIAL_SEQUENCE_NUMBER,
     DataFile,
@@ -28,7 +28,7 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
     ManifestFile,
 )
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, prune_columns
 from pyiceberg.table import Table
 from pyiceberg.table.delete_file_index import PATH_FIELD_ID, DeleteFileIndex
 from pyiceberg.table.snapshots import Operation, Snapshot, ancestors_between
@@ -369,7 +369,10 @@ def _validate_added_data_files(
     data_filter: BooleanExpression | None,
     parent_snapshot: Snapshot | None,
 ) -> None:
-    """Validate that no files matching a filter have been added to the table since a starting snapshot.
+    """Validate that no rows matching a filter have been added to the table since a starting snapshot.
+
+    Files are first ruled out by their column bounds; a file the bounds cannot rule out is read, and
+    conflicts only if one of its rows matches the filter.
 
     Args:
         table: Table to validate
@@ -378,10 +381,31 @@ def _validate_added_data_files(
         parent_snapshot: Ending snapshot on the branch being validated
 
     """
-    conflicting_entries = _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot)
-    if any(conflicting_entries):
+    conflicting_entries = [
+        entry
+        for entry in _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot)
+        if data_filter is None or _has_matching_rows(table, entry.data_file, data_filter)
+    ]
+    if conflicting_entries:
         conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries if entry.snapshot_id is not None}
         raise ValidationException(f"Added data files were found matching the filter for snapshots {conflicting_snapshots}!")
+
+
+def _has_matching_rows(table: Table, data_file: DataFile, data_filter: BooleanExpression) -> bool:
+    """Whether any row of a data file matches the filter, reading only the columns the filter references.
+
+    A file's column bounds only say that it *might* hold a matching row: keys of two writers
+    interleave within one file's min/max range, and an ``In`` over more than ``IN_PREDICATE_LIMIT``
+    literals is never ruled out by bounds at all. Refusing on bounds alone makes writers on disjoint
+    keys retry each other, so a file the bounds cannot rule out is read before it counts as a conflict.
+    """
+    from pyiceberg.io.pyarrow import ArrowScan
+    from pyiceberg.table import FileScanTask
+
+    schema = table.schema()
+    projected = prune_columns(schema, extract_field_ids(bind(schema, data_filter, case_sensitive=True)), select_full_types=False)
+    scan = ArrowScan(table.metadata, table.io, projected, data_filter, case_sensitive=True, limit=1)
+    return scan.to_table([FileScanTask(data_file)]).num_rows > 0
 
 
 def _validate_no_new_delete_files(
