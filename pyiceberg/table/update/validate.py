@@ -398,14 +398,22 @@ def _has_matching_rows(table: Table, data_file: DataFile, data_filter: BooleanEx
     interleave within one file's min/max range, and an ``In`` over more than ``IN_PREDICATE_LIMIT``
     literals is never ruled out by bounds at all. Refusing on bounds alone makes writers on disjoint
     keys retry each other, so a file the bounds cannot rule out is read before it counts as a conflict.
+
+    A filter Arrow has no kernel for, such as one on a ``uuid`` column, leaves the file a conflict,
+    as its bounds said.
     """
+    import pyarrow as pa
+
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.table import FileScanTask
 
     schema = table.schema()
     projected = prune_columns(schema, extract_field_ids(bind(schema, data_filter, case_sensitive=True)), select_full_types=False)
     scan = ArrowScan(table.metadata, table.io, projected, data_filter, case_sensitive=True, limit=1)
-    return scan.to_table([FileScanTask(data_file)]).num_rows > 0
+    try:
+        return scan.to_table([FileScanTask(data_file)]).num_rows > 0
+    except pa.ArrowNotImplementedError:
+        return True
 
 
 def _validate_no_new_delete_files(
